@@ -90,7 +90,7 @@ const audioUrl = toProviderParts({ uri: "file:///a.wav", mime: "audio/wav" }, b6
 assert.deepEqual(audioUrl, [{ type: "audio_url", audio_url: { url: `data:audio/wav;base64,${b64}` } }])
 
 const responsesAudio = toProviderParts({ uri: "file:///a.wav", mime: "audio/wav" }, b64, { audio: "responses_audio_url" })
-assert.deepEqual(responsesAudio, [{ type: "input_audio", audio_url: `data:audio/wav;base64,${b64}` }])
+assert.deepEqual(responsesAudio, [{ type: "input_audio", input_audio: { data: b64, format: "wav" } }])
 
 const video = toProviderParts({ uri: "file:///v.mp4", mime: "video/mp4", name: "v.mp4" }, b64)
 assert.deepEqual(video, [{ type: "video_url", video_url: { url: `data:video/mp4;base64,${b64}` } }])
