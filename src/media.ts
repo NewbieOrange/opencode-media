@@ -277,8 +277,13 @@ export function shouldInject(
 // ---------------------------------------------------------------------------
 
 export interface PartOptions {
-  /** Audio part shape. "input_audio" is the OpenAI chat standard (verified against vLLM). */
-  audio?: "input_audio" | "audio_url"
+  /**
+   * Audio part shape:
+   * - "input_audio": OpenAI Chat Completions `{type:"input_audio",input_audio:{...}}`
+   * - "audio_url": `{type:"audio_url",audio_url:{url}}` (some compatible servers)
+   * - "responses_audio_url": OpenAI Responses API `{type:"input_audio",audio_url}`
+   */
+  audio?: "input_audio" | "audio_url" | "responses_audio_url"
   /** Video part shape. "video_url" with a data URL (verified against vLLM/torchcodec). */
   video?: "video_url"
   /** Custom JSON template; placeholders: {data} {dataurl} {mime} {format} {name}. */
@@ -323,8 +328,12 @@ export function toProviderParts(ref: MediaRef, base64: string, opts: PartOptions
 
   if (kind === "audio") {
     const mode = opts.audio ?? "input_audio"
+    const dataUrl = `data:${ref.mime};base64,${base64}`
+    if (mode === "responses_audio_url") {
+      return [{ type: "input_audio", audio_url: dataUrl }]
+    }
     if (mode === "audio_url") {
-      return [{ type: "audio_url", audio_url: { url: `data:${ref.mime};base64,${base64}` } }]
+      return [{ type: "audio_url", audio_url: { url: dataUrl } }]
     }
     return [{ type: "input_audio", input_audio: { data: base64, format: formatFromMime(ref.mime) } }]
   }
