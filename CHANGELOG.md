@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Fix Responses-dialect audio injection**: send the standard OpenAI
+  `{type:"input_audio",input_audio:{data,format}}` content part instead of the
+  non-standard flat `{type:"input_audio",audio_url}` shape. The latter made
+  OpenAI-compatible gateways reject audio requests with HTTP 400
+  `MODEL_CAPABILITY_UNSUPPORTED: This request requires a native OpenAI Responses route`.
+
 ## 0.3.0 — 2026-09-27
 
 - **Image-style media snapshots**: media bytes are captured once, when the media

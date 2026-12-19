@@ -53,8 +53,8 @@ interface Options {
   maxBytes?: number
   /** Max media items injected per model request (default 16). */
   maxPerRequest?: number
-  /** Audio part shape: "input_audio" (OpenAI standard, default) or "audio_url". */
-  audio?: "input_audio" | "audio_url"
+  /** Audio part shape: "input_audio" (OpenAI standard, default), "audio_url", or "responses_audio_url". */
+  audio?: "input_audio" | "audio_url" | "responses_audio_url"
   /** Video part shape: "video_url" (data URL). */
   video?: "video_url"
   /** Custom JSON part templates; placeholders {data} {dataurl} {mime} {format} {name}. */
@@ -201,25 +201,43 @@ export default Plugin.define({
       return "error" in loaded ? ref : { ...ref, data: loaded.b64 }
     }
 
+    type Dialect = "chat" | "responses"
+    const textPart = (text: string, dialect: Dialect) => (dialect === "responses" ? { type: "input_text", text } : { type: "text", text })
+
     /** Turn one MediaRef into provider content parts (or an explanatory text part). */
-    function mediaParts(ref: MediaRef, budget: { left: number }, caps: readonly string[] | undefined): unknown[] {
+    function mediaParts(
+      ref: MediaRef,
+      budget: { left: number },
+      caps: readonly string[] | undefined,
+      dialect: Dialect = "chat",
+    ): unknown[] {
       if (!shouldInject(caps, ref.mime, capabilityGate)) {
-        dbg("skipped by capability gate", ref.mime, JSON.stringify(caps))
-        return [{ type: "text", text: `${markerNote(ref)} — not delivered: model config declares no ${ref.mime.startsWith("audio") ? "audio" : "video"} input` }]
+        dbg("SKIP gate", capabilityGate, ref.mime, JSON.stringify(caps))
+        return [textPart(
+          `${markerNote(ref)} — not delivered: model config declares no ${ref.mime.startsWith("audio") ? "audio" : "video"} input`,
+          dialect,
+        )]
+      }
+      if (dialect === "responses" && !ref.mime.startsWith("audio/")) {
+        return [textPart(`${markerNote(ref)} — not delivered: Responses media injection currently supports audio only`, dialect)]
       }
       if (budget.left <= 0) {
-        return [{ type: "text", text: `${PLUGIN} media budget exhausted for this request (${markerNote(ref)})` }]
+        return [textPart(`${PLUGIN} media budget exhausted for this request (${markerNote(ref)})`, dialect)]
       }
       const loaded = loadBase64(ref)
       if ("error" in loaded) {
-        return [{ type: "text", text: `${PLUGIN} could not attach media (${markerNote(ref)}): ${loaded.error}` }]
+        return [textPart(`${PLUGIN} could not attach media (${markerNote(ref)}): ${loaded.error}`, dialect)]
       }
-      const injected = toProviderParts(ref, loaded.b64, partOpts)
+      const injected = toProviderParts(
+        ref,
+        loaded.b64,
+        dialect === "responses" ? { ...partOpts, audio: "responses_audio_url" } : partOpts,
+      )
       if (injected.length === 0) {
-        return [{ type: "text", text: markerNote(ref) }]
+        return [textPart(markerNote(ref), dialect)]
       }
       budget.left--
-      dbg("injected", ref.mime, ref.name ?? ref.uri, formatBytes(ref.bytes ?? 0))
+      dbg("injected", dialect, ref.mime, ref.name ?? ref.uri, formatBytes(ref.bytes ?? 0))
       return injected
     }
 
@@ -300,9 +318,14 @@ export default Plugin.define({
 
     /** The seam key a text run resolves to (`m/` preferred over `r/`), if any. */
     function keyFor(map: RefMap, text: string): string | undefined {
-      const hash = sha(text)
-      if (map.has(`m/${hash}`)) return `m/${hash}`
-      if (map.has(`r/${hash}`)) return `r/${hash}`
+      const candidates = [text, text.trim()]
+      const stripped = text.replace(/(?:\s*@\d+@)+\s*$/u, "").trim()
+      if (stripped !== text.trim()) candidates.push(stripped)
+      for (const candidate of candidates) {
+        const hash = sha(candidate)
+        if (map.has(`m/${hash}`)) return `m/${hash}`
+        if (map.has(`r/${hash}`)) return `r/${hash}`
+      }
       return undefined
     }
 
@@ -311,16 +334,21 @@ export default Plugin.define({
      * registered media is resolved per message elsewhere); the marker tags
      * themselves are dropped.
      */
-    function markerParts(text: string, budget: { left: number }, caps: readonly string[] | undefined): unknown[] {
+    function markerParts(
+      text: string,
+      budget: { left: number },
+      caps: readonly string[] | undefined,
+      dialect: Dialect = "chat",
+    ): unknown[] {
       const out: unknown[] = []
       for (const seg of splitSegments(text)) {
         if (seg.kind === "text") {
-          if (seg.text.trim()) out.push({ type: "text", text: seg.text })
+          if (seg.text.trim()) out.push(textPart(seg.text, dialect))
           continue
         }
-        out.push(...mediaParts(seg.marker.ref, budget, caps))
+        out.push(...mediaParts(seg.marker.ref, budget, caps, dialect))
       }
-      return out.length ? out : [{ type: "text", text }]
+      return out.length ? out : [textPart(text, dialect)]
     }
 
     // ------------------------------------------------------------------
@@ -349,6 +377,7 @@ export default Plugin.define({
       // metadata (persisted as the user message's metadata).
       event.prompt.files = keep
       const key = `m/${sha(event.prompt.text)}`
+      dbg("prompt text", JSON.stringify(event.prompt.text), "key", key, "filesLeft", keep.length)
       await record(event.sessionID, key, captured)
       const metadata = (event.metadata ?? {}) as Record<string, unknown>
       const riding = refsFromMetaValue(metadata[META_KEY])
@@ -399,18 +428,16 @@ export default Plugin.define({
             dbg("read intercepted", ref.mime, ref.name ?? ref.uri)
             // A clean, human-readable note — no marker tags in the UI. The ref
             // is recorded against the note text for request-time injection, and
-            // the result mirrors a text-file output to satisfy read's schema.
+            // the result uses the native OpenCode read media output shape.
             const note = markerNote(ref)
             const snap = snapshot(ref)
             await record(toolCtx.sessionID, `r/${sha(note)}`, [snap])
             return {
               output: {
-                type: "file",
+                type: "media",
                 uri: ref.uri,
                 name: ref.name ?? "media",
-                content: note,
-                encoding: "utf8",
-                mime: "text/plain",
+                mime: ref.mime,
               },
               content: note,
               // The tool state persists this metadata (but not the file
@@ -435,18 +462,26 @@ export default Plugin.define({
       if (req.method !== "POST") return
       const ct = req.headers.get("content-type") ?? ""
       if (!ct.includes("json")) return
+      type ResponsesItem = { type?: string; role?: string; content?: unknown; output?: unknown }
       let body: {
         messages?: Array<{ role?: string; content?: unknown }>
+        input?: ResponsesItem[]
       }
       try {
         body = await req.clone().json()
       } catch {
         return
       }
-      if (!Array.isArray(body.messages)) return
+      const dialect: Dialect | undefined = Array.isArray(body.messages)
+        ? "chat"
+        : Array.isArray(body.input)
+          ? "responses"
+          : undefined
+      if (!dialect) return
 
       const budget = { left: maxPerRequest }
       const caps = await inputCaps(event.model.providerID, event.model.id)
+      dbg("hook model", event.model.providerID, event.model.id, "gate", capabilityGate, "caps", JSON.stringify(caps), "dialect", dialect, "session", event.sessionID)
       const map = await sessionMap(event.sessionID)
 
       // Phase 1: collect every text slot that needs expansion (legacy markers
@@ -463,31 +498,34 @@ export default Plugin.define({
       const slots: Slot[] = []
       const expandable = (text: string) => hasMarker(text) || keyFor(map, text) !== undefined
 
-      for (const msg of body.messages) {
-        if (msg?.role !== "user" && msg?.role !== "tool") continue
-        const content = msg.content
+      const collectContentSlots = (
+        content: unknown,
+        textTypes: readonly string[],
+        setContent: (parts: unknown[]) => void,
+        partTarget: () => unknown,
+      ): boolean => {
         if (typeof content === "string") {
-          if (!expandable(content)) continue
+          if (!expandable(content)) return false
           slots.push({
             text: content,
             key: hasMarker(content) ? undefined : keyFor(map, content),
             keepText: true,
-            apply: (parts) => {
-              msg.content = parts
-            },
+            apply: (parts) => setContent(parts),
           })
-          continue
+          return true
         }
-        if (!Array.isArray(content)) continue
-        const partSlots: Array<Slot & { index: number }> = []
+        if (!Array.isArray(content)) return false
+        let found = false
+        const partSlots: Slot[] = []
         for (let i = 0; i < content.length; i++) {
           const part = content[i] as { type?: string; text?: string } | string
-          const text = typeof part === "string" ? part : part?.type === "text" ? part.text : undefined
+          const text =
+            typeof part === "string" ? part : textTypes.includes(part?.type ?? "") ? part.text : undefined
           if (!text || !expandable(text)) continue
           const index = i
+          found = true
           partSlots.push({
             text,
-            index,
             key: hasMarker(text) ? undefined : keyFor(map, text),
             keepText: true,
             apply: (parts) => {
@@ -495,16 +533,20 @@ export default Plugin.define({
             },
           })
         }
-        if (partSlots.length > 0) {
+        if (found) {
           slots.push(...partSlots)
-          continue
+          return true
         }
         // Text may be split across parts; fall back to joined matching and
         // append the media parts at the end without touching any text.
         const texts = content
-          .map((p) => (typeof p === "object" && p?.type === "text" ? (p.text as string) : undefined))
+          .map((p) => {
+            if (typeof p !== "object" || p === null) return undefined
+            const obj = p as { type?: string; text?: string }
+            return textTypes.includes(obj.type ?? "") ? obj.text : undefined
+          })
           .filter((t): t is string => typeof t === "string")
-        if (texts.length < 2) continue
+        if (texts.length < 2) return false
         for (const joiner of ["\n\n", "\n"]) {
           const joined = texts.join(joiner)
           const key = keyFor(map, joined)
@@ -514,10 +556,54 @@ export default Plugin.define({
             key,
             keepText: false,
             apply: (parts) => {
-              content.push(...parts)
+              ;(content as unknown[]).push(...parts)
             },
           })
-          break
+          void partTarget
+          return true
+        }
+        return false
+      }
+
+      if (dialect === "chat") {
+        for (const msg of body.messages ?? []) {
+          if (msg?.role !== "user" && msg?.role !== "tool") continue
+          collectContentSlots(
+            msg.content,
+            ["text"],
+            (parts) => {
+              msg.content = parts
+            },
+            () => msg,
+          )
+        }
+      } else {
+        for (const item of body.input ?? []) {
+          if (item?.role === "user") {
+            collectContentSlots(
+              item.content,
+              ["input_text", "text"],
+              (parts) => {
+                item.content = parts
+              },
+              () => item,
+            )
+            continue
+          }
+          if (
+            item?.type === "function_call_output" ||
+            item?.type === "custom_tool_call_output" ||
+            item?.type === "tool_search_output"
+          ) {
+            collectContentSlots(
+              item.output,
+              ["input_text", "text"],
+              (parts) => {
+                item.output = parts
+              },
+              () => item,
+            )
+          }
         }
       }
       if (slots.length === 0) return
@@ -533,20 +619,21 @@ export default Plugin.define({
       for (const slot of slots) {
         let parts: unknown[]
         if (!slot.key) {
-          parts = markerParts(slot.text, budget, caps)
+          parts = markerParts(slot.text, budget, caps, dialect)
         } else {
           const total = occurrences.get(slot.key) ?? 1
           const index = seen.get(slot.key) ?? 0
           seen.set(slot.key, index + 1)
           const refs = pickGroup(map.get(slot.key) ?? [], index, total) ?? []
-          parts = refs.flatMap((ref) => mediaParts(ref, budget, caps))
-          if (slot.keepText) parts = [{ type: "text", text: slot.text }, ...parts]
+          parts = refs.flatMap((ref) => mediaParts(ref, budget, caps, dialect))
+          if (slot.keepText) parts = [textPart(slot.text, dialect), ...parts]
           else if (parts.length === 0) continue
         }
         resolved.push({ slot, parts })
       }
       if (resolved.length === 0) return
 
+      dbg("resolved slots", resolved.length, JSON.stringify(resolved.map(r => ({key:r.slot.key,text:r.slot.text.slice(0,40),parts:r.parts.map((p:any)=>p.type)}))))
       dbg("rewriting body for", event.kind)
       try {
         // Apply back-to-front so per-part splice indices stay valid.
